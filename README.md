@@ -1,18 +1,23 @@
 # Tidal Bot
 
-## Import a playlist from a YAML file
+## Import playlists from YAML files
 
 ```sh
 python -m tidal_bot --import-playlist playlist.yaml
+python -m tidal_bot --import-playlist playlist_a.yaml playlist_b.yaml
 ```
 
-Parses the YAML file, searches each song on Tidal and adds it to every target
+Parses the YAML files, searches each song on Tidal and adds it to every target
 playlist it is not already in. Playlists are created if they do not exist,
 optionally inside their given folder. Every song missing from at least one
 playlist is interactively confirmed once (pick one of the candidates or skip)
 and then added to all playlists it is missing from. When playlists were
 updated, a summary is sent to Telegram (if `config/telegram.yaml` is
 configured).
+
+Playlists are then ordered like the song lists. Several files can target the
+same playlist: their songs are ordered following the order of the files on the
+command line. Tracks that are not in any song list are left where they are.
 
 YAML file format:
 

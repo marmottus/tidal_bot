@@ -10,7 +10,7 @@ from pydantic import BaseModel, ValidationError
 from tidal_bot.api import Playlist, Track
 from tidal_bot.bot.telegram import TelegramBot, markdown_escape
 from tidal_bot.config import CONFIG_FILE, PLAYLISTS_YAML_PATH
-from tidal_bot.import_playlist import import_playlist
+from tidal_bot.import_playlist import import_playlists
 from tidal_bot.logger import init_logging
 from tidal_bot.rss.rss import Rss
 from tidal_bot.spotify.spotify import MySpotify
@@ -368,10 +368,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--import-playlist",
         type=Path,
+        nargs="+",
         metavar="YAML_FILE",
-        help="parse a YAML playlist file, create the Tidal playlist (in the "
-        "optional folder) if it does not exist and interactively confirm "
-        "every song not yet in the playlist",
+        help="parse YAML playlist files, create the Tidal playlists (in the "
+        "optional folder) if they do not exist, interactively confirm "
+        "every song not yet in the playlists and order the playlists like "
+        "the song lists (files are applied in the given order)",
     )
     return parser.parse_args()
 
@@ -381,6 +383,6 @@ if __name__ == "__main__":
 
     args = _parse_args()
     if args.import_playlist is not None:
-        sys.exit(asyncio.run(import_playlist(args.import_playlist)))
+        sys.exit(asyncio.run(import_playlists(args.import_playlist)))
 
     asyncio.run(main(), debug=False)

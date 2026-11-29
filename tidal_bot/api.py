@@ -29,6 +29,9 @@ class Album:
         return output
 
 
+_ARTIST_SEPARATORS = re.compile(r"\s*(?:&|,|\bfeat\.?|\bft\.?|\bfeaturing\b)\s*")
+
+
 def normalize_artist_name(name: str) -> set[str]:
     """Normalize artist name for comparison."""
     lower = (
@@ -37,13 +40,10 @@ def normalize_artist_name(name: str) -> set[str]:
         .decode("ascii")
     )
 
-    normalized: set[str] = set()
-
-    for separator in ("&", ","):
-        if separator in lower:
-            normalized.update(lower.split(separator))
-        else:
-            normalized.add(lower)
+    normalized: set[str] = {lower.strip()}
+    normalized.update(
+        part.strip() for part in _ARTIST_SEPARATORS.split(lower) if part.strip()
+    )
 
     return normalized
 

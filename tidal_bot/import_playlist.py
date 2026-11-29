@@ -62,7 +62,20 @@ def _artists_match(song: SongEntry, track: Track) -> bool:
     for artist in track.artists:
         track_artists.update(normalize_artist_name(artist))
 
-    return bool(song_artists & track_artists)
+    if song_artists & track_artists:
+        return True
+
+    # Accept partial names, e.g. "Laura" for "Laura Põldvere"
+    return any(
+        _is_word_subset(a, b) or _is_word_subset(b, a)
+        for a in song_artists
+        for b in track_artists
+    )
+
+
+def _is_word_subset(a: str, b: str) -> bool:
+    words_a = set(a.split())
+    return bool(words_a) and words_a <= set(b.split())
 
 
 def _titles_are_similar(a: str, b: str) -> bool:
@@ -156,43 +169,41 @@ async def _send_summary(
     await bot.send_message(message="\n".join(lines))
 
 
-async def import_playlist(yaml_path: Path) -> int:
-    config = _parse_playlist_file(yaml_path)
-    if config is None:
-        return 1
+type PlaylistKey = tuple[str | None, str]
 
-    tidal = MyTidal()
-    try:
-        await tidal.connect()
-    except Exception as e:
-        logger.error("Tidal connection error: %s", e)
-        return 1
 
-    playlists: list[Playlist] = []
-    for target in config.playlists:
-        playlist = tidal.create_playlist(
-            playlist_name=target.name,
-            parent_folder_name=target.folder,
-            public=target.public,
-        )
-        if playlist is None:
-            logger.error("Failed to create or get Tidal playlist %s", target.name)
-            return 1
+def _playlist_key(target: PlaylistTarget) -> PlaylistKey:
+    return (target.folder, target.name)
 
-        playlists.append(playlist)
 
-    added: dict[str, list[Track]] = {p.name: [] for p in playlists}
+async def _import_songs(
+    tidal: MyTidal,
+    yaml_path: Path,
+    config: PlaylistFile,
+    playlists: dict[PlaylistKey, Playlist],
+    ordered: dict[PlaylistKey, list[Track]],
+) -> int:
+    targets = [
+        (_playlist_key(t), playlists[_playlist_key(t)]) for t in config.playlists
+    ]
+    target_playlists = [playlist for _, playlist in targets]
+
+    added: dict[str, list[Track]] = {p.name: [] for p in target_playlists}
     already_present: list[SongEntry] = []
     declined: list[SongEntry] = []
     not_found: list[SongEntry] = []
     errors: list[tuple[SongEntry, str]] = []
 
     for song in config.songs:
-        missing_from = [
-            playlist
-            for playlist in playlists
-            if not any(_song_matches_track(song, track) for track in playlist.tracks)
-        ]
+        missing_from: list[tuple[PlaylistKey, Playlist]] = []
+        for key, playlist in targets:
+            present = next(
+                (t for t in playlist.tracks if _song_matches_track(song, t)), None
+            )
+            if present is None:
+                missing_from.append((key, playlist))
+            else:
+                ordered[key].append(present)
 
         if not missing_from:
             logger.info("⏭️  %s already in all playlists, skipping", song.full_name())
@@ -202,6 +213,11 @@ async def import_playlist(yaml_path: Path) -> int:
         candidates = _filter_candidates(
             song, tidal.search_tracks(f"{song.song} {song.artist}", limit=10)
         )
+        if not candidates:
+            # The artist name may be incomplete or differ in Tidal, retry on title
+            candidates = _filter_candidates(
+                song, tidal.search_tracks(song.song, limit=25)
+            )
 
         if not candidates:
             logger.warning("❓ No Tidal track found for %s", song.full_name())
@@ -213,7 +229,7 @@ async def import_playlist(yaml_path: Path) -> int:
             album = f" [{candidate.album.name}]" if candidate.album else ""
             logger.info("  %d. %s%s", i, candidate.full_name(), album)
 
-        playlist_names = ", ".join(f"'{p.name}'" for p in missing_from)
+        playlist_names = ", ".join(f"'{p.name}'" for _, p in missing_from)
         choice = _ask_track_choice(playlist_names, len(candidates))
         if choice is None:
             logger.info("🚫 Skipping %s", song.full_name())
@@ -221,18 +237,19 @@ async def import_playlist(yaml_path: Path) -> int:
             continue
 
         track = candidates[choice]
-        for playlist in missing_from:
+        for key, playlist in missing_from:
             if tidal.add_track(playlist, track):
                 logger.info(
                     "✅ Added %s to playlist %s", track.full_name(), playlist.name
                 )
                 added[playlist.name].append(track)
+                ordered[key].append(track)
             else:
                 errors.append((song, playlist.name))
 
     logger.info("--------------------------------")
-    logger.info("Import summary:")
-    for playlist in playlists:
+    logger.info("Import summary for %s:", yaml_path.name)
+    for playlist in target_playlists:
         logger.info("  📋 %s:", playlist.name)
         logger.info("    ✅ Added: %d", len(added[playlist.name]))
         if playlist.uri:
@@ -248,6 +265,74 @@ async def import_playlist(yaml_path: Path) -> int:
         logger.info("  ❌ %s (%s)", song.full_name(), playlist_name)
 
     if any(added.values()) and (not_found or declined or errors):
-        await _send_summary(yaml_path, playlists, added, not_found + declined, errors)
+        await _send_summary(
+            yaml_path, target_playlists, added, not_found + declined, errors
+        )
 
     return 0 if not errors else 1
+
+
+async def import_playlists(yaml_paths: list[Path]) -> int:
+    configs: list[tuple[Path, PlaylistFile]] = []
+    exit_code = 0
+    for yaml_path in yaml_paths:
+        config = _parse_playlist_file(yaml_path)
+        if config is None:
+            exit_code = 1
+        else:
+            configs.append((yaml_path, config))
+
+    if not configs:
+        return 1
+
+    tidal = MyTidal()
+    try:
+        await tidal.connect()
+    except Exception as e:
+        logger.error("Tidal connection error: %s", e)
+        return 1
+
+    # A playlist shared by several files is created and fetched only once
+    playlists: dict[PlaylistKey, Playlist] = {}
+    ordered: dict[PlaylistKey, list[Track]] = {}
+    valid_configs: list[tuple[Path, PlaylistFile]] = []
+    for yaml_path, config in configs:
+        for target in config.playlists:
+            key = _playlist_key(target)
+            if key in playlists:
+                continue
+
+            playlist = tidal.create_playlist(
+                playlist_name=target.name,
+                parent_folder_name=target.folder,
+                public=target.public,
+            )
+            if playlist is None:
+                logger.error("Failed to create or get Tidal playlist %s", target.name)
+                break
+
+            playlists[key] = playlist
+            ordered[key] = []
+        else:
+            valid_configs.append((yaml_path, config))
+            continue
+
+        logger.error("Skipping %s", yaml_path)
+        exit_code = 1
+
+    for yaml_path, config in valid_configs:
+        if await _import_songs(tidal, yaml_path, config, playlists, ordered) != 0:
+            exit_code = 1
+
+    for key, playlist in playlists.items():
+        if not ordered[key]:
+            continue
+
+        moves = tidal.order_playlist(playlist, ordered[key])
+        if moves is None:
+            logger.error("❌ Failed to reorder playlist %s", playlist.name)
+            exit_code = 1
+        elif moves:
+            logger.info("🔀 Reordered playlist %s (%d moves)", playlist.name, moves)
+
+    return exit_code

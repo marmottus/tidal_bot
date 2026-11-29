@@ -147,6 +147,12 @@ def _parse_track(tidal_track: TidalTrack) -> Track | None:
     )
 
 
+def _move_track(playlist: UserPlaylist, index: int, position: int) -> bool:
+    # Tidal rejects edits made with an outdated ETag (412), so refresh it first
+    playlist._reparse()  # noqa: SLF001
+    return playlist.move_by_index(index, position)
+
+
 class MyTidal(Api):
     def __init__(self) -> None:
         logger.info("Initial Tidal API")
@@ -423,6 +429,62 @@ class MyTidal(Api):
                 playlist.tracks.append(track)
 
         return True
+
+    def order_playlist(self, playlist: Playlist, tracks: Sequence[Track]) -> int | None:
+        """Move the given tracks so they appear in the given order.
+
+        The tracks keep the positions they already occupy in the playlist, other
+        tracks are left untouched. Returns the number of moves, None on error.
+        """
+        if not isinstance(playlist.api_playlist, UserPlaylist):
+            logger.error("Playlist is not a Tidal UserPlaylist")
+            return None
+
+        current = [
+            (str(t.id), (t.isrc or "").upper())
+            for t in _fetch_with_limit(
+                playlist.api_playlist.tracks,
+                message=f"Fetching tracks from playlist {playlist.name}",
+            )
+        ]
+
+        wanted: list[str] = []
+        for track in tracks:
+            found = next(
+                (
+                    track_id
+                    for track_id, isrc in current
+                    if isrc == track.isrc and track_id not in wanted
+                ),
+                None,
+            )
+            if found is not None:
+                wanted.append(found)
+
+        slots = [i for i, (track_id, _) in enumerate(current) if track_id in wanted]
+        order = [track_id for track_id, _ in current]
+        for slot, track_id in zip(slots, wanted, strict=False):
+            order[slot] = track_id
+
+        ids = [track_id for track_id, _ in current]
+        moves = 0
+        for position, track_id in enumerate(order):
+            if ids[position] == track_id:
+                continue
+
+            index = ids.index(track_id, position)
+            logger.debug(
+                "Moving track %s from position %d to %d", track_id, index, position
+            )
+            moved = _retry_on_error(_move_track, playlist.api_playlist, index, position)
+            if moved is None or not moved:
+                logger.error("Error moving track %s in %s", track_id, playlist.name)
+                return None
+
+            ids.insert(position, ids.pop(index))
+            moves += 1
+
+        return moves
 
     def merge_playlists(
         self,
