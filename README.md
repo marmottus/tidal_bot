@@ -16,6 +16,12 @@ updated, a summary is sent to Telegram (if `config/telegram.yaml` is
 configured). Existing tracks are matched by artist and title. For titles,
 punctuation is treated as whitespace, and case and accents are ignored.
 
+At the prompt, `s` remembers the ISRCs of all shown candidates for that YAML
+file; `n` skips once. Remembered candidates will not be proposed again,
+but new candidates can still appear. Remove an ISRC from
+`.session/import/skipped-candidates.yaml` to allow it again. Files are
+identified by their absolute paths.
+
 Playlists are then ordered like the song lists. Several files can target the
 same playlist: their songs are ordered following the order of the files on the
 command line. Tracks that are not in any song list are left where they are.

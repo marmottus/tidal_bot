@@ -1,16 +1,20 @@
 import difflib
 import logging
+import tempfile
 import unicodedata
+from enum import Enum
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from tidal_bot.api import Playlist, Track, normalize_artist_name
 from tidal_bot.bot.telegram import TelegramSender, markdown_escape
 from tidal_bot.tidal.tidal import MyTidal
 
 logger = logging.getLogger("import")
+IMPORT_CACHE_DIR = Path(__file__).parent.parent / ".session" / "import"
+SKIPPED_CANDIDATES_PATH = IMPORT_CACHE_DIR / "skipped-candidates.yaml"
 
 
 class SongEntry(BaseModel):
@@ -30,6 +34,38 @@ class PlaylistTarget(BaseModel):
 class PlaylistFile(BaseModel):
     playlists: list[PlaylistTarget]
     songs: list[SongEntry]
+
+
+class SkipChoice(Enum):
+    ONCE = "once"
+    REMEMBER = "remember"
+
+
+type SkippedCandidates = dict[str, list[str]]
+
+
+def _load_skipped_candidates(path: Path) -> SkippedCandidates:
+    if not path.exists():
+        return {}
+
+    with path.open(encoding="utf-8") as f:
+        adapter = TypeAdapter(dict[str, list[str]])
+        return adapter.validate_python(yaml.safe_load(f))
+
+
+def _save_skipped_candidates(path: Path, skipped: SkippedCandidates) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as f:
+            temp_path = Path(f.name)
+            yaml.safe_dump(skipped, f, allow_unicode=True, sort_keys=True)
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _parse_playlist_file(yaml_path: Path) -> PlaylistFile | None:
@@ -97,7 +133,11 @@ def _song_matches_track(song: SongEntry, track: Track) -> bool:
     return _artists_match(song, track)
 
 
-def _filter_candidates(song: SongEntry, candidates: list[Track]) -> list[Track]:
+def _filter_candidates(
+    song: SongEntry,
+    candidates: list[Track],
+    skipped_isrcs: set[str],
+) -> tuple[list[Track], bool]:
     """Keep only relevant tracks (artist and similar title), exact matches first."""
     relevant = [
         track
@@ -105,20 +145,29 @@ def _filter_candidates(song: SongEntry, candidates: list[Track]) -> list[Track]:
         if _artists_match(song, track) and _titles_are_similar(song.song, track.name)
     ]
 
-    return sorted(relevant, key=lambda t: not _song_matches_track(song, t))[:5]
+    available = [t for t in relevant if t.isrc.upper() not in skipped_isrcs]
+    available.sort(key=lambda t: not _song_matches_track(song, t))
+    return available[:5], len(available) < len(relevant)
 
 
-def _ask_track_choice(playlist_names: str, num_candidates: int) -> int | None:
+def _ask_track_choice(
+    playlist_names: str,
+    num_candidates: int,
+) -> int | SkipChoice:
     prompt = (
         f"➕ Add to {playlist_names}? "
-        f"[Enter = add 1, 1-{num_candidates} = pick, s = skip] "
+        f"[Enter = add 1, 1-{num_candidates} = pick, "
+        "s = skip and remember shown candidates, n = skip once] "
     )
 
     while True:
         choice = input(prompt).strip().lower()
 
-        if choice in ("s", "n", "skip", "no"):
-            return None
+        if choice in ("n", "no"):
+            return SkipChoice.ONCE
+
+        if choice in ("s", "skip", "r", "remember"):
+            return SkipChoice.REMEMBER
 
         if not choice:
             return 0
@@ -184,6 +233,7 @@ async def _import_songs(
     config: PlaylistFile,
     playlists: dict[PlaylistKey, Playlist],
     ordered: dict[PlaylistKey, list[Track]],
+    skipped: SkippedCandidates,
 ) -> int:
     targets = [
         (_playlist_key(t), playlists[_playlist_key(t)]) for t in config.playlists
@@ -195,6 +245,7 @@ async def _import_songs(
     declined: list[SongEntry] = []
     not_found: list[SongEntry] = []
     errors: list[tuple[SongEntry, str]] = []
+    file_key = str(yaml_path.resolve())
 
     for song in config.songs:
         missing_from: list[tuple[PlaylistKey, Playlist]] = []
@@ -212,18 +263,29 @@ async def _import_songs(
             already_present.append(song)
             continue
 
-        candidates = _filter_candidates(
-            song, tidal.search_tracks(f"{song.song} {song.artist}", limit=10)
+        skipped_isrcs = {isrc.upper() for isrc in skipped.get(file_key, [])}
+        candidates, had_skipped = _filter_candidates(
+            song,
+            tidal.search_tracks(f"{song.song} {song.artist}", limit=10),
+            skipped_isrcs,
         )
         if not candidates:
             # The artist name may be incomplete or differ in Tidal, retry on title
-            candidates = _filter_candidates(
-                song, tidal.search_tracks(song.song, limit=25)
+            candidates, retry_had_skipped = _filter_candidates(
+                song, tidal.search_tracks(song.song, limit=25), skipped_isrcs
             )
+            had_skipped = had_skipped or retry_had_skipped
 
         if not candidates:
-            logger.warning("❓ No Tidal track found for %s", song.full_name())
-            not_found.append(song)
+            if had_skipped:
+                logger.info(
+                    "🚫 All found candidates for %s were previously rejected",
+                    song.full_name(),
+                )
+                declined.append(song)
+            else:
+                logger.warning("❓ No Tidal track found for %s", song.full_name())
+                not_found.append(song)
             continue
 
         logger.info("🎵 Candidates for %s:", song.full_name())
@@ -233,7 +295,29 @@ async def _import_songs(
 
         playlist_names = ", ".join(f"'{p.name}'" for _, p in missing_from)
         choice = _ask_track_choice(playlist_names, len(candidates))
-        if choice is None:
+        if isinstance(choice, SkipChoice):
+            if choice == SkipChoice.REMEMBER:
+                updated = {
+                    **skipped,
+                    file_key: sorted(
+                        skipped_isrcs | {t.isrc.upper() for t in candidates}
+                    ),
+                }
+                try:
+                    _save_skipped_candidates(SKIPPED_CANDIDATES_PATH, updated)
+                except (OSError, yaml.YAMLError) as e:
+                    logger.error(
+                        "Failed to save skipped candidates to %s: %s",
+                        SKIPPED_CANDIDATES_PATH,
+                        e,
+                    )
+                    return 1
+                skipped.update(updated)
+                logger.info(
+                    "💾 Remembered %d rejected candidates for %s",
+                    len(candidates),
+                    song.full_name(),
+                )
             logger.info("🚫 Skipping %s", song.full_name())
             declined.append(song)
             continue
@@ -287,6 +371,16 @@ async def import_playlists(yaml_paths: list[Path]) -> int:
     if not configs:
         return 1
 
+    try:
+        skipped = _load_skipped_candidates(SKIPPED_CANDIDATES_PATH)
+    except (OSError, UnicodeError, yaml.YAMLError, ValidationError) as e:
+        logger.error(
+            "Failed to load skipped candidates from %s: %s",
+            SKIPPED_CANDIDATES_PATH,
+            e,
+        )
+        return 1
+
     tidal = MyTidal()
     try:
         await tidal.connect()
@@ -323,7 +417,10 @@ async def import_playlists(yaml_paths: list[Path]) -> int:
         exit_code = 1
 
     for yaml_path, config in valid_configs:
-        if await _import_songs(tidal, yaml_path, config, playlists, ordered) != 0:
+        if (
+            await _import_songs(tidal, yaml_path, config, playlists, ordered, skipped)
+            != 0
+        ):
             exit_code = 1
 
     for key, playlist in playlists.items():
