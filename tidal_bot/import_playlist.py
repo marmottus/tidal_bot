@@ -49,11 +49,13 @@ def _parse_playlist_file(yaml_path: Path) -> PlaylistFile | None:
 
 
 def _normalize_title(title: str) -> str:
-    return (
-        unicodedata.normalize("NFD", title.strip().casefold())
-        .encode("ascii", "ignore")
-        .decode("ascii")
+    normalized = unicodedata.normalize("NFD", title.casefold())
+    without_punctuation = "".join(
+        " " if unicodedata.category(char).startswith("P") else char
+        for char in normalized
     )
+    ascii_title = without_punctuation.encode("ascii", "ignore").decode("ascii")
+    return " ".join(ascii_title.split())
 
 
 def _artists_match(song: SongEntry, track: Track) -> bool:

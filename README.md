@@ -13,7 +13,8 @@ optionally inside their given folder. Every song missing from at least one
 playlist is interactively confirmed once (pick one of the candidates or skip)
 and then added to all playlists it is missing from. When playlists were
 updated, a summary is sent to Telegram (if `config/telegram.yaml` is
-configured).
+configured). Existing tracks are matched by artist and title. For titles,
+punctuation is treated as whitespace, and case and accents are ignored.
 
 Playlists are then ordered like the song lists. Several files can target the
 same playlist: their songs are ordered following the order of the files on the
