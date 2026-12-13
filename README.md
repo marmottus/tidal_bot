@@ -15,6 +15,8 @@ and then added to all playlists it is missing from. When playlists were
 updated, a summary is sent to Telegram (if `config/telegram.yaml` is
 configured). Existing tracks are matched by artist and title. For titles,
 punctuation is treated as whitespace, and case and accents are ignored.
+Candidate proposals show the release year of the associated album when Tidal
+provides it.
 
 At the prompt, `s` remembers the ISRCs of all shown candidates for that YAML
 file; `n` skips once. Remembered candidates will not be proposed again,

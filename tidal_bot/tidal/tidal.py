@@ -107,6 +107,10 @@ def _parse_album(tidal_album: TidalAlbum) -> Album | None:
         if tidal_album.num_tracks is not None
         else 0,
         artists=artists,
+        id=tidal_album.id,
+        release_year=(
+            tidal_album.release_date.year if tidal_album.release_date else None
+        ),
     )
 
 
@@ -158,6 +162,7 @@ class MyTidal(Api):
         logger.info("Initial Tidal API")
 
         self._session = Session()
+        self._album_release_years: dict[int, int | None] = {}
 
         self._session_path = (
             Path(__file__).parent.parent.parent / ".session/tidal/session.yaml"
@@ -621,6 +626,28 @@ class MyTidal(Api):
                 tracks.append(found_track)
 
         return tracks
+
+    def get_album_release_year(self, album: Album) -> int | None:
+        if album.release_year is not None:
+            return album.release_year
+        if album.id is None:
+            return None
+        if album.id in self._album_release_years:
+            return self._album_release_years[album.id]
+
+        tidal_album = _retry_on_error(self._session.album, str(album.id))
+        if tidal_album is None:
+            logger.warning(
+                "Could not fetch release year for album %s",
+                album.name,
+            )
+            return None
+
+        year = None
+        if tidal_album.release_date:
+            year = tidal_album.release_date.year
+        self._album_release_years[album.id] = year
+        return year
 
     def add_track(self, playlist: Playlist, track: Track) -> bool:
         if not isinstance(playlist.api_playlist, UserPlaylist):

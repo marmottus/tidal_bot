@@ -18,6 +18,8 @@ class Album:
     name: str
     total_tracks: int
     artists: set[str] = field(default_factory=set)
+    id: int | None = None
+    release_year: int | None = None
 
     def __str__(self) -> str:
         output = (

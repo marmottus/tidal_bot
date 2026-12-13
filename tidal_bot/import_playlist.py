@@ -291,7 +291,19 @@ async def _import_songs(
         logger.info("🎵 Candidates for %s:", song.full_name())
         for i, candidate in enumerate(candidates, start=1):
             album = f" [{candidate.album.name}]" if candidate.album else ""
-            logger.info("  %d. %s%s", i, candidate.full_name(), album)
+            year = (
+                tidal.get_album_release_year(candidate.album)
+                if candidate.album
+                else None
+            )
+            year_text = str(year) if year is not None else "year unknown"
+            logger.info(
+                "  %d. %s%s (%s)",
+                i,
+                candidate.full_name(),
+                album,
+                year_text,
+            )
 
         playlist_names = ", ".join(f"'{p.name}'" for _, p in missing_from)
         choice = _ask_track_choice(playlist_names, len(candidates))
