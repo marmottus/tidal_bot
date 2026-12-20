@@ -17,6 +17,8 @@ configured). Existing tracks are matched by artist and title. For titles,
 punctuation is treated as whitespace, and case and accents are ignored.
 Candidate proposals show the release year of the associated album when Tidal
 provides it.
+Ukrainian Cyrillic titles are transliterated for matching, and trailing
+parenthesized or bracketed title variants are also accepted.
 
 At the prompt, `s` remembers the ISRCs of all shown candidates for that YAML
 file; `n` skips once. Remembered candidates will not be proposed again,
@@ -40,5 +42,13 @@ playlists:
 songs:
   - artist: Some Artist
     song: Some Song
+  - artist: Anka
+    song: Bile Lychko
+    alphabet: ukrainian
 ```
+
+Set `alphabet: ukrainian` on an entry when Tidal may display the song title
+or artist name in Ukrainian. It enables Ukrainian search variants and matching
+for that entry. Transliteration is approximate and may not recover every
+spelling. The previous `cyrillic` value remains accepted as an alias.
 

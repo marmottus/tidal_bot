@@ -1,9 +1,12 @@
 import difflib
 import logging
+import re
 import tempfile
 import unicodedata
 from enum import Enum
+from itertools import islice
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -20,6 +23,7 @@ SKIPPED_CANDIDATES_PATH = IMPORT_CACHE_DIR / "skipped-candidates.yaml"
 class SongEntry(BaseModel):
     artist: str
     song: str
+    alphabet: Literal["ukrainian", "cyrillic"] | None = None
 
     def full_name(self) -> str:
         return f"{self.song} - {self.artist}"
@@ -84,8 +88,110 @@ def _parse_playlist_file(yaml_path: Path) -> PlaylistFile | None:
         return None
 
 
+_UKRAINIAN_TRANSLITERATION = {
+    "а": "a",
+    "б": "b",
+    "в": "v",
+    "г": "h",
+    "ґ": "g",
+    "д": "d",
+    "е": "e",
+    "є": "ie",
+    "ж": "zh",
+    "з": "z",
+    "и": "y",
+    "і": "i",
+    "ї": "i",
+    "й": "i",
+    "к": "k",
+    "л": "l",
+    "м": "m",
+    "н": "n",
+    "о": "o",
+    "п": "p",
+    "р": "r",
+    "с": "s",
+    "т": "t",
+    "у": "u",
+    "ф": "f",
+    "х": "kh",
+    "ц": "ts",
+    "ч": "ch",
+    "ш": "sh",
+    "щ": "shch",
+    "ь": "",
+    "ю": "iu",
+    "я": "ia",
+}
+
+_UKRAINIAN_INITIAL = {
+    "є": "ye",
+    "ї": "yi",
+    "й": "y",
+    "ю": "yu",
+    "я": "ya",
+}
+
+_PARENTHESIZED_TITLE = re.compile(r"\s*[\(\[].*?[\)\]]\s*$")
+_PARENTHESIZED_PART = re.compile(r"[\(\[]([^)\]]+)[\)\]]")
+
+_LATIN_UKRAINIAN_PREFIXES = (
+    ("shch", ("щ",)),
+    ("zh", ("ж",)),
+    ("kh", ("х",)),
+    ("ts", ("ц",)),
+    ("ch", ("ч",)),
+    ("sh", ("ш",)),
+    ("ye", ("є",)),
+    ("yi", ("ї",)),
+    ("yu", ("ю",)),
+    ("ya", ("я",)),
+    ("ie", ("є",)),
+    ("iu", ("ю",)),
+    ("ia", ("я", "іа", "ія")),
+)
+
+_LATIN_UKRAINIAN_LETTERS = {
+    "a": ("а",),
+    "b": ("б",),
+    "c": ("ц",),
+    "d": ("д",),
+    "e": ("е",),
+    "f": ("ф",),
+    "g": ("ґ", "г"),
+    "h": ("г",),
+    "i": ("і", "и", "ї"),
+    "j": ("й",),
+    "k": ("к",),
+    "l": ("л",),
+    "m": ("м",),
+    "n": ("н",),
+    "o": ("о",),
+    "p": ("п",),
+    "r": ("р",),
+    "s": ("с",),
+    "t": ("т",),
+    "u": ("у",),
+    "v": ("в",),
+    "w": ("в",),
+    "x": ("кс",),
+    "y": ("и", "й"),
+    "z": ("з",),
+}
+
+
 def _normalize_title(title: str) -> str:
-    normalized = unicodedata.normalize("NFD", title.casefold())
+    lowered = title.lower()
+    transliterated = "".join(
+        (
+            _UKRAINIAN_INITIAL[char]
+            if char in _UKRAINIAN_INITIAL
+            and (index == 0 or not lowered[index - 1].isalpha())
+            else _UKRAINIAN_TRANSLITERATION.get(char, char)
+        )
+        for index, char in enumerate(lowered)
+    )
+    normalized = unicodedata.normalize("NFD", transliterated)
     without_punctuation = "".join(
         " " if unicodedata.category(char).startswith("P") else char
         for char in normalized
@@ -94,11 +200,84 @@ def _normalize_title(title: str) -> str:
     return " ".join(ascii_title.split())
 
 
+def _latin_to_ukrainian_variants(text: str, limit: int = 64) -> list[str]:
+    lowered = text.casefold()
+    variants = [""]
+    index = 0
+
+    while index < len(lowered):
+        matched = False
+        for prefix, prefix_replacements in _LATIN_UKRAINIAN_PREFIXES:
+            if lowered.startswith(prefix, index):
+                variants = list(
+                    islice(
+                        (
+                            variant + replacement
+                            for variant in variants
+                            for replacement in prefix_replacements
+                        ),
+                        limit,
+                    )
+                )
+                index += len(prefix)
+                matched = True
+                break
+
+        if matched:
+            continue
+
+        char = lowered[index]
+        replacements = _LATIN_UKRAINIAN_LETTERS.get(char)
+        if replacements is None:
+            variants = [variant + char for variant in variants]
+        else:
+            variants = list(
+                islice(
+                    (
+                        variant + replacement
+                        for replacement in replacements
+                        for variant in variants
+                    ),
+                    limit,
+                )
+            )
+        index += 1
+
+    return variants
+
+
+def _title_variants(
+    title: str,
+    alphabet: Literal["ukrainian", "cyrillic"] | None = None,
+) -> set[str]:
+    variants = {_normalize_title(title)}
+    base_title = _PARENTHESIZED_TITLE.sub("", title)
+    variants.add(_normalize_title(base_title))
+    variants.update(
+        _normalize_title(part) for part in _PARENTHESIZED_PART.findall(title)
+    )
+    if alphabet in ("ukrainian", "cyrillic"):
+        variants.update(
+            _normalize_title(ukrainian_title)
+            for ukrainian_title in _latin_to_ukrainian_variants(title)
+        )
+    variants.discard("")
+    return variants
+
+
 def _artists_match(song: SongEntry, track: Track) -> bool:
     song_artists = normalize_artist_name(song.artist)
     track_artists: set[str] = set()
     for artist in track.artists:
         track_artists.update(normalize_artist_name(artist))
+
+    if song.alphabet in ("ukrainian", "cyrillic"):
+        song_artists.update(_title_variants(song.artist, song.alphabet))
+        track_artists.update(
+            variant
+            for artist in track.artists
+            for variant in _title_variants(artist, song.alphabet)
+        )
 
     if song_artists & track_artists:
         return True
@@ -116,18 +295,30 @@ def _is_word_subset(a: str, b: str) -> bool:
     return bool(words_a) and words_a <= set(b.split())
 
 
-def _titles_are_similar(a: str, b: str) -> bool:
-    normalized_a = _normalize_title(a)
-    normalized_b = _normalize_title(b)
+def _titles_are_similar(
+    a: str,
+    b: str,
+    alphabet: Literal["ukrainian", "cyrillic"] | None = None,
+) -> bool:
+    variants_a = _title_variants(a, alphabet)
+    variants_b = _title_variants(b, alphabet)
 
-    if normalized_a in normalized_b or normalized_b in normalized_a:
-        return True
+    for variant_a in variants_a:
+        for variant_b in variants_b:
+            if variant_a in variant_b or variant_b in variant_a:
+                return True
 
-    return difflib.SequenceMatcher(None, normalized_a, normalized_b).ratio() >= 0.8
+            if difflib.SequenceMatcher(None, variant_a, variant_b).ratio() >= 0.8:
+                return True
+
+    return False
 
 
 def _song_matches_track(song: SongEntry, track: Track) -> bool:
-    if _normalize_title(song.song) != _normalize_title(track.name):
+    if not (
+        _title_variants(song.song, song.alphabet)
+        & _title_variants(track.name, song.alphabet)
+    ):
         return False
 
     return _artists_match(song, track)
@@ -142,12 +333,42 @@ def _filter_candidates(
     relevant = [
         track
         for track in candidates
-        if _artists_match(song, track) and _titles_are_similar(song.song, track.name)
+        if _artists_match(song, track)
+        and _titles_are_similar(song.song, track.name, song.alphabet)
     ]
 
     available = [t for t in relevant if t.isrc.upper() not in skipped_isrcs]
     available.sort(key=lambda t: not _song_matches_track(song, t))
     return available[:5], len(available) < len(relevant)
+
+
+def _alternate_search_queries(song: SongEntry) -> list[str]:
+    if song.alphabet not in ("ukrainian", "cyrillic"):
+        return []
+
+    title_variants = _latin_to_ukrainian_variants(song.song, 4)
+    artist_variants = _latin_to_ukrainian_variants(song.artist, 4)
+    queries = [
+        f"{title} {artist}" for title in title_variants for artist in artist_variants
+    ]
+    queries.extend(title_variants)
+    return list(dict.fromkeys(queries))
+
+
+def _search_all_tracks(
+    tidal: MyTidal,
+    queries: list[str],
+    limit: int,
+) -> list[Track]:
+    tracks: list[Track] = []
+    seen: set[str] = set()
+    for query in queries:
+        for track in tidal.search_tracks(query, limit=limit):
+            key = track.isrc.upper()
+            if key and key not in seen:
+                seen.add(key)
+                tracks.append(track)
+    return tracks
 
 
 def _ask_track_choice(
@@ -264,15 +485,22 @@ async def _import_songs(
             continue
 
         skipped_isrcs = {isrc.upper() for isrc in skipped.get(file_key, [])}
+        search_queries = [
+            f"{song.song} {song.artist}",
+            *_alternate_search_queries(song),
+        ]
         candidates, had_skipped = _filter_candidates(
             song,
-            tidal.search_tracks(f"{song.song} {song.artist}", limit=10),
+            _search_all_tracks(tidal, search_queries, limit=10),
             skipped_isrcs,
         )
         if not candidates:
             # The artist name may be incomplete or differ in Tidal, retry on title
+            title_queries = [song.song, *_alternate_search_queries(song)[-4:]]
             candidates, retry_had_skipped = _filter_candidates(
-                song, tidal.search_tracks(song.song, limit=25), skipped_isrcs
+                song,
+                _search_all_tracks(tidal, title_queries, limit=25),
+                skipped_isrcs,
             )
             had_skipped = had_skipped or retry_had_skipped
 
